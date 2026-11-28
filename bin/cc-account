@@ -1,0 +1,699 @@
+#!/usr/bin/python3 -I
+"""cc-account: switch between official Claude (claude.ai subscription) logins of Claude Code.
+
+A login = $CLAUDE_CONFIG_DIR/.credentials.json + the account-scoped keys of $CLAUDE_CONFIG_DIR/.claude.json
+(oauthAccount and a few caches that are not keyed by account uuid). Everything else (history, projects,
+settings, memory, MCP, plugins) is shared by all accounts and never touched.
+
+Never calls `claude auth logout`: logout, and login over an existing stored login, revoke that token on the
+server, which would kill the saved snapshot. Before `claude auth login` the current login is saved and moved
+aside, so login finds nothing to revoke.
+
+Every network step (claude subprocesses, usage queries) uses the proxy from Claude's settings.json `env`.
+See ../README.md.
+"""
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+VERSION = "1.1.0"
+
+# ---------- paths ----------
+CFG_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or ""
+if CFG_DIR:
+    CRED = os.path.join(CFG_DIR, ".credentials.json")
+    GCFG = os.path.join(CFG_DIR, ".claude.json")
+    SETTINGS = os.path.join(CFG_DIR, "settings.json")
+    DEFAULT_ACCT = os.path.join(os.path.dirname(os.path.abspath(CFG_DIR)), "accounts")
+else:
+    CRED = os.path.expanduser("~/.claude/.credentials.json")
+    GCFG = os.path.expanduser("~/.claude.json")
+    SETTINGS = os.path.expanduser("~/.claude/settings.json")
+    DEFAULT_ACCT = os.path.expanduser("~/.claude-accounts")
+ACCT = os.environ.get("CC_ACCOUNTS_DIR") or DEFAULT_ACCT
+BACKUP = os.path.join(ACCT, ".backup")
+REQUIRE_PROXY = os.environ.get("CC_ACCOUNT_REQUIRE_PROXY", "") not in ("", "0")
+CLAUDE = os.environ.get("CC_ACCOUNT_CLAUDE") or shutil.which("claude") or "claude"
+
+# ---------- constants ----------
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy",
+              "NO_PROXY", "no_proxy")
+KEEP_BACKUPS = 20
+EMAIL_RE = re.compile(r"^[^@\s/]+@[^@\s/]+\.[^@\s/]+$")
+# Account-scoped keys of .claude.json that are NOT self-validated by account uuid.
+ACCOUNT_KEYS = (
+    "oauthAccount",
+    "cachedExtraUsageDisabledReason",
+    "modelAccessCache",
+    "orgModelDefaultCache",
+    "additionalModelOptionsCache",
+    "additionalModelOptionsAnsweredAt",
+    "additionalModelCostsCache",
+    "autoCompactWindowsCache",
+    "claudeCodeFirstTokenDate",
+    "hasAvailableSubscription",
+)
+
+HELP = f"""cc {VERSION} —— 在多个 Claude 官方账号之间切换（用官方 claude auth login 登录）
+
+用法
+  cc list                    列出账号、套餐、登录有效期和剩余额度（● = 当前）
+  cc add <邮箱>              官方登录一个账号并保存（当前账号会先自动保存）
+  cc add <邮箱> --relogin    对已有/当前账号强制重新登录（刷新套餐等登录信息）
+  cc switch <邮箱>           切换到已保存的账号
+  cc remove <邮箱>           删除一个账号的本地快照
+  cc help                    显示本帮助
+  cc version                 显示版本、路径和代理
+
+选项
+  --force                    有 claude 进程在运行时仍执行；remove 时不确认
+
+切换和登录前请退出所有 claude 会话（含 `claude daemon stop --any`）。
+历史、设置、memory 等所有账号共用，不受影响。网络请求一律走 settings.json 里的代理。
+别名：ls = list，rm = remove；也可用 cc-account 代替 cc。"""
+
+
+class Fail(Exception):
+    """A user-facing error: printed to stderr, exit code 1."""
+
+
+def say(msg=""):
+    print(msg, flush=True)
+
+
+def warn(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+# ---------- files ----------
+def read_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_atomic(path, text, mode=0o600):
+    tmp = f"{path}.cc-tmp-{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def dump(obj):
+    """Same layout Claude Code writes: 2-space indent, raw UTF-8, no trailing newline."""
+    return json.dumps(obj, indent=2, ensure_ascii=False)
+
+
+def backup_gcfg():
+    os.makedirs(BACKUP, mode=0o700, exist_ok=True)
+    dst = os.path.join(BACKUP, f"claude.json.{dt.datetime.now():%Y%m%d-%H%M%S}")
+    shutil.copy2(GCFG, dst)
+    os.chmod(dst, 0o600)
+    olds = sorted(f for f in os.listdir(BACKUP) if f.startswith("claude.json."))
+    for f in olds[:-KEEP_BACKUPS]:
+        os.unlink(os.path.join(BACKUP, f))
+
+
+# ---------- login state ----------
+def norm(email):
+    e = (email or "").strip().lower()
+    if not EMAIL_RE.match(e):
+        raise Fail(f"邮箱格式不对：{email!r}")
+    return e
+
+
+def slot(email):
+    return os.path.join(ACCT, email)
+
+
+def slot_cred(email):
+    return os.path.join(slot(email), "credentials.json")
+
+
+def slots():
+    if not os.path.isdir(ACCT):
+        return []
+    return sorted(d for d in os.listdir(ACCT) if not d.startswith(".") and os.path.isfile(slot_cred(d)))
+
+
+def oauth(cred_path):
+    try:
+        return read_json(cred_path).get("claudeAiOauth") or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def current_email():
+    """Email of the login Claude Code currently uses, or None."""
+    c = oauth(CRED)
+    if not c.get("refreshToken") and not c.get("accessToken"):
+        return None
+    try:
+        e = (read_json(GCFG).get("oauthAccount") or {}).get("emailAddress")
+    except (OSError, ValueError):
+        return None
+    return e.lower() if e else None
+
+
+def expired(cred_path):
+    """True if the refresh token in this credentials file is past its expiry."""
+    rexp = oauth(cred_path).get("refreshTokenExpiresAt")
+    return bool(rexp) and rexp < time.time() * 1000
+
+
+def save_current(quiet=False):
+    """Copy the live login into its slot (creating it). Returns the email, or None if not logged in."""
+    e = current_email()
+    if not e:
+        return None
+    d = slot(e)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    with open(CRED, encoding="utf-8") as f:
+        write_atomic(slot_cred(e), f.read())
+    g = read_json(GCFG)
+    keys = {k: g[k] for k in ACCOUNT_KEYS if k in g}
+    write_atomic(os.path.join(d, "config.json"), dump({"savedAt": int(time.time() * 1000), "keys": keys}))
+    if not quiet:
+        say(f"已保存当前账号 {e} 的最新登录状态")
+    return e
+
+
+def load_slot(email):
+    with open(slot_cred(email), encoding="utf-8") as f:
+        cred_text = f.read()
+    try:
+        keys = read_json(os.path.join(slot(email), "config.json")).get("keys", {})
+    except (OSError, ValueError):
+        keys = {}
+    return cred_text, keys
+
+
+def apply_login(cred_text, keys):
+    """Install a login: credentials file + account-scoped keys (keys absent from the snapshot are removed)."""
+    backup_gcfg()
+    g = read_json(GCFG)
+    for k in ACCOUNT_KEYS:
+        if k in keys:
+            g[k] = keys[k]
+        else:
+            g.pop(k, None)
+    os.makedirs(os.path.dirname(CRED), exist_ok=True)
+    write_atomic(CRED, cred_text)
+    write_atomic(GCFG, dump(g))
+
+
+def clear_login():
+    """Move the live login out of the way (it is already saved), so `claude auth login` has nothing to revoke."""
+    backup_gcfg()
+    g = read_json(GCFG)
+    for k in ACCOUNT_KEYS:
+        g.pop(k, None)
+    write_atomic(GCFG, dump(g))
+    if os.path.exists(CRED):
+        os.unlink(CRED)
+
+
+# ---------- proxy ----------
+def proxy_env():
+    """Environment for claude subprocesses: always carries the proxy from Claude's settings.json env."""
+    env = dict(os.environ)
+    try:
+        cfg = read_json(SETTINGS).get("env") or {}
+    except (OSError, ValueError):
+        cfg = {}
+    for k in PROXY_KEYS:
+        if isinstance(cfg.get(k), str) and cfg[k]:
+            env[k] = cfg[k]
+    return env
+
+
+def proxy_url():
+    env = proxy_env()
+    return env.get("HTTPS_PROXY") or env.get("https_proxy") or env.get("HTTP_PROXY") or env.get("http_proxy")
+
+
+def proxy_problem():
+    """Why network steps must not run now, or None.
+
+    A configured proxy (settings.json env, else the shell env) must accept connections: never fall back to
+    direct. With no proxy configured, going direct is fine unless CC_ACCOUNT_REQUIRE_PROXY is set."""
+    url = proxy_url()
+    if not url:
+        return f"{SETTINGS} 的 env 里没有配置代理（已设置 CC_ACCOUNT_REQUIRE_PROXY）" if REQUIRE_PROXY else None
+    u = urllib.parse.urlsplit(url)
+    try:
+        socket.create_connection((u.hostname, u.port or 80), timeout=3).close()
+    except OSError as ex:
+        return f"代理 {url} 连不上（{ex}）"
+    return None
+
+
+def require_proxy():
+    problem = proxy_problem()
+    if problem:
+        raise Fail(f"{problem}。为避免直连已取消，请先启动代理或在 settings.json 里配好")
+    url = proxy_url()
+    say(f"网络请求走代理 {url}" if url else "未配置代理，网络请求直连")
+
+
+# ---------- safety ----------
+def claude_procs():
+    me = os.getpid()
+    out = []
+    for p in os.listdir("/proc"):
+        if not p.isdigit() or int(p) == me:
+            continue
+        try:
+            with open(f"/proc/{p}/cmdline", "rb") as f:
+                argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+        except OSError:
+            continue
+        if not argv:
+            continue
+        a0 = os.path.basename(argv[0])
+        if a0 in ("claude", "claude.exe") or (
+                a0 in ("node", "bun") and len(argv) > 1 and "claude-code" in argv[1]):
+            out.append((int(p), " ".join(argv)[:110]))
+    return out
+
+
+def ensure_idle(force):
+    procs = claude_procs()
+    if not procs:
+        return
+    warn("还有 claude 进程在运行，它们会把旧账号写回凭据文件，覆盖切换结果：")
+    for pid, cmd in procs:
+        warn(f"  {pid}  {cmd}")
+    warn("请先退出所有 claude 会话；后台守护进程可用 `claude daemon stop --any` 停掉。")
+    if not force:
+        raise Fail("已取消（确实要继续可加 --force）")
+    warn("--force：仍然继续。")
+
+
+def env_warning():
+    for v in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+        if os.environ.get(v):
+            warn(f"注意：当前 shell 设置了 {v}，它会优先于这里切换的登录。可执行 unset {v}")
+
+
+def need_claude():
+    if not shutil.which(CLAUDE):
+        raise Fail(f"找不到 claude（{CLAUDE}）：请把 Claude Code 加到 PATH，或设置 CC_ACCOUNT_CLAUDE")
+
+
+def confirm(q):
+    try:
+        return input(f"{q} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def show_status():
+    r = subprocess.run([CLAUDE, "auth", "status", "--text"], capture_output=True, text=True, env=proxy_env())
+    for line in (r.stdout or r.stderr).strip().splitlines():
+        say(f"  {line}")
+
+
+# ---------- usage ----------
+def fetch_usage(cred_path):
+    """GET /api/oauth/usage with this login's access token (read-only, never refreshes). Returns (data, error)."""
+    c = oauth(cred_path)
+    tok = c.get("accessToken")
+    if not tok:
+        return None, "无 access token"
+    if c.get("expiresAt") and c["expiresAt"] < time.time() * 1000 + 30000:
+        return None, "access token 已过期，切换到该账号用一下即可刷新"
+    env = proxy_env()
+    proxies = {k: env.get(f"{k.upper()}_PROXY") or env.get(f"{k}_proxy") for k in ("http", "https")}
+    proxies = {k: v for k, v in proxies.items() if v}
+    if not proxies and REQUIRE_PROXY:
+        return None, "未配置代理，未查询"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))  # {} = direct
+    req = urllib.request.Request(USAGE_URL, headers={
+        "Authorization": f"Bearer {tok}", "anthropic-beta": "oauth-2025-04-20", "Accept": "application/json"})
+    try:
+        with opener.open(req, timeout=20) as r:
+            return json.loads(r.read()), None
+    except urllib.error.HTTPError as ex:
+        return None, f"HTTP {ex.code}"
+    except (OSError, ValueError) as ex:
+        return None, f"请求失败：{ex}"
+
+
+def until(iso):
+    if not iso:
+        return "未开始计时"
+    try:
+        t = dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return "?"
+    sec = max(0, int(t - time.time()))
+    if sec >= 86400:
+        return f"{sec // 86400}天{sec % 86400 // 3600}小时后重置"
+    if sec >= 3600:
+        return f"{sec // 3600}小时{sec % 3600 // 60}分后重置"
+    return f"{sec // 60}分后重置"
+
+
+def ago(ms):
+    sec = max(0, int(time.time() - ms / 1000))
+    if sec < 3600:
+        return f"{sec // 60}分钟前"
+    if sec < 86400:
+        return f"{sec // 3600}小时前"
+    return f"{sec // 86400}天前"
+
+
+def usage_items(data):
+    """[(name, percent_left or None, reset_text)] from a /api/oauth/usage response."""
+    items = []
+    for lim in data.get("limits") or []:
+        kind = lim.get("kind") or ""
+        scope = ((lim.get("scope") or {}).get("model") or {}).get("display_name")
+        name = {"session": "5小时", "weekly_all": "本周"}.get(kind, "本周" if kind.startswith("weekly") else kind)
+        if scope:
+            name += f"·{scope}"
+        pct = lim.get("percent")
+        items.append((name, None if pct is None else max(0.0, 100.0 - pct), until(lim.get("resets_at"))))
+    if not items:  # older response shape
+        for k, name in (("five_hour", "5小时"), ("seven_day", "本周"), ("seven_day_opus", "本周·Opus")):
+            v = data.get(k)
+            if v and v.get("utilization") is not None:
+                items.append((name, max(0.0, 100.0 - v["utilization"]), until(v.get("resets_at"))))
+    return items
+
+
+# ---------- pretty output ----------
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def sty(text, *codes):
+    return f"\033[{';'.join(codes)}m{text}\033[0m" if COLOR and codes else text
+
+
+def dwidth(text):
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+
+
+def pad(text, width):
+    return text + " " * max(0, width - dwidth(text))
+
+
+def level(left):
+    return "32" if left > 50 else "33" if left > 20 else "31"
+
+
+def bar(left, width=24):
+    if left is None:
+        return sty("·" * width, "2")
+    filled = round(width * left / 100)
+    return sty("█" * filled, level(left)) + sty("░" * (width - filled), "2")
+
+
+def pct_text(left):
+    return "  ?" if left is None else sty(f"{left:>3.0f}%", "1", level(left))
+
+
+def fmt_day(ms):
+    return dt.datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d") if ms else "-"
+
+
+def days_left(ms):
+    d = (ms / 1000 - time.time()) / 86400
+    return f"还剩 {int(d)} 天" if d >= 1 else f"还剩 {max(0, int(d * 24))} 小时"
+
+
+def plan_label(acct, cred):
+    """Plan from the account profile (Claude Code refreshes it); the sign-in record goes stale after upgrades."""
+    org = (acct.get("organizationType") or "").removeprefix("claude_")
+    m = re.search(r"max_(\d+x)", acct.get("organizationRateLimitTier") or "")
+    if org == "max" and m:
+        return f"Max {m.group(1)}"
+    plan = org or cred.get("subscriptionType") or "-"
+    return plan.capitalize() if plan != "-" else "-"
+
+
+# ---------- commands ----------
+def cmd_list(args):
+    cur = current_email()
+    names = slots()
+    if not names and not cur:
+        say("还没有任何账号。用 cc add <邮箱> 添加。")
+        return
+    now = time.time() * 1000
+    # the current account is read from the live login, the others from their snapshots
+    targets = {e: (CRED if e == cur else slot_cred(e)) for e in names}
+    if cur:
+        targets[cur] = CRED
+    problem = proxy_problem()
+    results = {}
+    if not problem:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futs = {e: ex.submit(fetch_usage, p) for e, p in targets.items()}
+            results = {e: f.result() for e, f in futs.items()}
+
+    order = sorted(targets, key=lambda e: (e != cur, e))
+    ew = max(dwidth(e) for e in order)
+    say()
+    for e in order:
+        c = oauth(targets[e])
+        try:
+            meta = read_json(os.path.join(slot(e), "config.json"))
+        except (OSError, ValueError):
+            meta = {}
+        acct = (meta.get("keys") or {}).get("oauthAccount") or {}
+        is_cur = e == cur
+        if is_cur:
+            try:
+                acct = read_json(GCFG).get("oauthAccount") or acct
+            except (OSError, ValueError):
+                pass
+
+        mark = sty("●", "1", "32") if is_cur else sty("○", "2")
+        name = pad(e, ew)
+        head = (f"{mark} {sty(name, '1') if is_cur else name}  {sty(pad(plan_label(acct, c), 6), '36')}  "
+                + (sty("当前", "1", "32") if is_cur else "    "))
+        info = []
+        rexp = c.get("refreshTokenExpiresAt")
+        if rexp and rexp < now:
+            info.append(sty("登录已过期，需重新 cc add", "1", "31"))
+        elif rexp:
+            info.append(f"登录有效至 {fmt_day(rexp)}（{days_left(rexp)}）")
+        if meta.get("savedAt"):
+            info.append(f"保存于 {fmt_day(meta['savedAt'])}")
+        elif e not in names:
+            info.append(sty("尚未保存", "33"))
+        say(head + ("   " + sty("  ".join(info), "2") if info else ""))
+
+        cache = os.path.join(slot(e), "usage.json")
+        data, err = results.get(e, (None, f"{problem}，未查询" if problem else None))
+        note = None
+        if data is not None:
+            if os.path.isdir(slot(e)):
+                write_atomic(cache, dump({"fetchedAt": int(now), "data": data}))
+        else:
+            try:
+                old = read_json(cache)
+                data = old["data"]
+                note = f"{ago(old['fetchedAt'])}的数据（{err}）"
+            except (OSError, ValueError, KeyError):
+                note = f"额度查不到（{err}）"
+        items = usage_items(data) if data is not None else []
+        lw = max([dwidth(n) for n, _, _ in items] + [10])
+        for label, left, reset in items:
+            say(f"    {pad(label, lw)}  {bar(left)}  剩 {pct_text(left)}   {sty(reset, '2')}")
+        if note:
+            say("    " + sty(note, "2", "33"))
+        say()
+    if not cur:
+        say("当前没有登录任何账号。")
+    env_warning()
+
+
+def cmd_add(args, force, relogin):
+    if len(args) != 1:
+        raise Fail("用法：cc add <邮箱> [--relogin]")
+    e = norm(args[0])
+    cur = current_email()
+    live_expired = expired(CRED)
+    if e == cur and not live_expired and not relogin:
+        save_current(quiet=True)
+        say(f"{e} 就是当前登录的账号，已直接保存，无需重新登录。（要重新登录用 --relogin）")
+        return
+    if e == cur:
+        say(f"重新登录当前账号 {e}。" if not live_expired else f"{e} 的登录已过期，重新登录并覆盖它的快照。")
+    elif e in slots():
+        if expired(slot_cred(e)):
+            say(f"{e} 的快照已过期，重新登录并覆盖它。")
+        elif not relogin and not confirm(f"{e} 已存在且未过期。重新登录并覆盖它的快照？"):
+            raise Fail("已取消")
+    need_claude()
+    ensure_idle(force)
+    require_proxy()
+    prev = save_current()
+    prev_login = load_slot(prev) if prev else None
+
+    def rollback(reason):
+        if prev_login:
+            apply_login(*prev_login)
+            say(f"{reason}，已恢复到原账号 {prev}。")
+        else:
+            clear_login()
+            say(f"{reason}。")
+
+    clear_login()
+    say(f"\n开始官方登录：在浏览器打开下面的链接，用 {e} 授权，然后把页面上的 code 粘贴回来。")
+    say("（浏览器若已登着别的 claude.ai 账号，建议用无痕窗口打开链接）\n")
+    try:
+        rc = subprocess.call([CLAUDE, "auth", "login", "--claudeai", "--email", e], env=proxy_env())
+    except KeyboardInterrupt:
+        rollback("\n已中断")
+        raise Fail("未添加")
+    got = current_email()
+
+    if rc != 0 or not got:
+        rollback("登录没有完成")
+        raise Fail("未添加")
+    if got != e and got == prev:
+        save_current(quiet=True)
+        say(f"\n登录进来的还是原账号 {prev}（浏览器里登着这个号），{e} 未添加。")
+        raise Fail("请在无痕窗口里用目标账号重新 cc add。")
+    if got != e:
+        say(f"\n登录进来的是 {got}，不是 {e}。")
+        if confirm(f"以 {got} 保存这个账号？"):
+            save_current(quiet=True)
+            say(f"已保存为 {got}。")
+            if prev_login:
+                apply_login(*prev_login)
+                say(f"当前账号仍是 {prev}；要用 {got} 请 cc switch {got}")
+            return
+        rollback("未保存")
+        raise Fail("未添加")
+    save_current(quiet=True)
+    say(f"\n已添加并切换到 {e}：")
+    show_status()
+
+
+def cmd_switch(args, force):
+    if len(args) != 1:
+        raise Fail("用法：cc switch <邮箱>")
+    e = norm(args[0])
+    if e not in slots():
+        raise Fail(f"没有 {e}。已有账号：{', '.join(slots()) or '无'}（用 cc add {e} 添加）")
+    if e == current_email():
+        say(f"当前已经是 {e}。")
+        env_warning()
+        return
+    if expired(slot_cred(e)):
+        raise Fail(f"{e} 的登录已过期（{fmt_day(oauth(slot_cred(e)).get('refreshTokenExpiresAt'))}），"
+                   f"请 cc add {e} 重新登录")
+    need_claude()
+    ensure_idle(force)
+    save_current()
+    apply_login(*load_slot(e))
+    say(f"已切换到 {e}：")
+    show_status()
+    env_warning()
+    say("新开的 claude 会使用这个账号；历史会话可用 claude --continue / --resume 接着用。")
+
+
+def cmd_remove(args, force):
+    if len(args) != 1:
+        raise Fail("用法：cc remove <邮箱>")
+    e = norm(args[0])
+    if e not in slots():
+        raise Fail(f"没有 {e}")
+    if e == current_email():
+        raise Fail(f"{e} 是当前登录的账号，先 cc switch 到别的账号再删除")
+    if not force and not confirm(f"删除 {e} 的本地登录快照？"):
+        raise Fail("已取消")
+    shutil.rmtree(slot(e))
+    say(f"已删除 {e}。（只删了本地快照；服务器上这个登录仍有效，要作废可在 claude.ai 设置里退出该设备）")
+
+
+def cmd_version():
+    r = subprocess.run([CLAUDE, "--version"], capture_output=True, text=True, env=proxy_env())
+    say(f"cc {VERSION}  ({os.path.realpath(__file__)})")
+    say(f"Claude Code {(r.stdout or r.stderr).strip() or '?'}  ({CLAUDE})")
+    say(f"配置目录  {CFG_DIR or '~/.claude'}")
+    say(f"快照目录  {ACCT}")
+    say(f"代理      {proxy_url() or '未配置（直连）'}（来自 {SETTINGS}）"
+        + ("，必须走代理" if REQUIRE_PROXY else ""))
+
+
+def main(argv):
+    force = "--force" in argv
+    relogin = "--relogin" in argv
+    argv = [a for a in argv if a not in ("--force", "--relogin")]
+    cmd, args = (argv[0], argv[1:]) if argv else ("help", [])
+    if cmd in ("help", "-h", "--help"):
+        say(HELP)
+        return 0
+    if cmd in ("version", "-v", "--version"):
+        try:
+            cmd_version()
+        except FileNotFoundError:
+            warn(f"找不到 claude（{CLAUDE}）：请把 Claude Code 加到 PATH，或设置 CC_ACCOUNT_CLAUDE")
+            return 1
+        return 0
+    commands = {"list": cmd_list, "ls": cmd_list,
+                "add": lambda a: cmd_add(a, force, relogin),
+                "switch": lambda a: cmd_switch(a, force),
+                "remove": lambda a: cmd_remove(a, force), "rm": lambda a: cmd_remove(a, force)}
+    if cmd not in commands:
+        warn(f"cc: 未知命令 '{cmd}'\n")
+        warn(HELP)
+        return 2
+    if not os.path.isfile(GCFG):
+        warn(f"找不到 {GCFG}（CLAUDE_CONFIG_DIR={CFG_DIR!r}）")
+        return 1
+    os.makedirs(ACCT, mode=0o700, exist_ok=True)
+    os.chmod(ACCT, 0o700)
+    fd = os.open(os.path.join(ACCT, ".lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        warn("另一个 cc 命令正在运行。")
+        return 1
+    try:
+        commands[cmd](args)
+    except Fail as ex:
+        warn(str(ex))
+        return 1
+    except FileNotFoundError as ex:
+        if ex.filename != CLAUDE:
+            raise
+        warn(f"找不到 claude（{CLAUDE}）：请把 Claude Code 加到 PATH，或设置 CC_ACCOUNT_CLAUDE")
+        return 1
+    except KeyboardInterrupt:
+        warn("\n已中断。")
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    import signal
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # quiet exit when piped into head/less
+    sys.exit(main(sys.argv[1:]))

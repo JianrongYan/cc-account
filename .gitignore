@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+# never commit login snapshots or backups
+accounts/
+*.bak*
+.lock
