@@ -1,11 +1,11 @@
 # cc-account
 
-在多个 **Claude 官方账号**（claude.ai Pro / Max 订阅）之间切换 Claude Code 的登录。
+用于在多个 **Claude 官方账号** 之间切换
 
-- 登录走官方 `claude auth login`：出链接 → 浏览器授权 → 粘贴 code，和平时登录完全一样。
-- 切换只换"登录"本身；聊天历史、项目、设置、memory、MCP、插件所有账号共用，不受影响。
-- `cc list` 显示每个账号的套餐、登录有效期和剩余额度（进度条）。
-- 网络请求（登录、额度查询）走 Claude Code `settings.json` 里配置的代理；配置了代理但连不上时拒绝执行，不会退回直连。
+- 登录走官方 `claude auth login`：出链接 → 浏览器授权 → 粘贴 code，和平时登录完全一样
+- 切换只换"账号"本身；聊天历史、项目、设置、memory、MCP、插件所有账号共用，不受影响
+- `cc list` 显示每个账号的套餐、登录有效期和剩余额度
+- 所有网络请求（登录、额度查询）走 Claude Code `settings.json` 里配置的代理；走代理失败拒绝执行，不会退回直连
 
 版本 1.1.0 · 只依赖 Python 3.9+ 标准库 · Linux + bash · [MIT License](LICENSE)
 
@@ -17,7 +17,7 @@
 
 - Python 3.9+（`python3`）
 - Claude Code，`claude` 在 PATH 上（或用 `CC_ACCOUNT_CLAUDE` 指定）
-- 用 claude.ai 账号登录 Claude Code（不是 API key / Console 账号）
+- 官方 Claude.ai 登录
 - 可选：`CLAUDE_CONFIG_DIR`。不设置时使用默认的 `~/.claude` 和 `~/.claude.json`
 - 可选：在 `settings.json` 的 `env` 里配置 `HTTPS_PROXY` / `HTTP_PROXY`，`cc` 的网络请求会走它（见下文"代理"）
 
